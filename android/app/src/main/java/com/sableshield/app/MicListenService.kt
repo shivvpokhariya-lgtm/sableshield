@@ -55,6 +55,10 @@ import androidx.core.content.ContextCompat
 class MicListenService : Service() {
 
     companion object {
+        // Notification action: "Hang up" on the scam warning. Tapping it
+        // stops SableShield listening and clears the warning; see
+        // handleHangUp() for why it cannot end the cellular call itself.
+        const val ACTION_HANG_UP = "com.sableshield.app.HANG_UP"
         const val ACTION_PARTIAL = "com.sableshield.app.ACTION_PARTIAL"
         const val ACTION_FINAL = "com.sableshield.app.ACTION_FINAL"
         const val ACTION_STATUS = "com.sableshield.app.ACTION_STATUS"
@@ -150,6 +154,10 @@ class MicListenService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_HANG_UP) {
+            handleHangUp()
+            return START_NOT_STICKY
+        }
         val lang = intent?.getStringExtra(EXTRA_LANG)
             ?: getSharedPreferences("sableshield", Context.MODE_PRIVATE)
                 .getString("lang", ModelDownloader.LANG_AUTO)
@@ -555,6 +563,31 @@ class MicListenService : Service() {
      *    broadcast instead — MainActivity shows the warning banner and
      *    the overlay banner still warns over the call screen.
      */
+    /**
+     * "Hang up" from the scam notification. Honest limit, stated in the
+     * status line too: Android only lets the default dialer (or a system
+     * app) end a cellular call — a third-party app cannot. So this stops
+     * SableShield listening, clears the scam warning, and tries the
+     * TelecomManager endCall() anyway (it will throw for a sideloaded
+     * app, and that failure is swallowed). The user still hangs up in
+     * the dialer to end the call itself.
+     */
+    private fun handleHangUp() {
+        try {
+            val telecom = getSystemService(TELECOM_SERVICE) as? android.telecom.TelecomManager
+            telecom?.endCall()
+        } catch (ignored: Exception) {
+        }
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIF_SCAM_ID)
+        } catch (ignored: Exception) {
+        }
+        stopRecording()
+        broadcastStatus("Listening stopped — hang up in your dialer to end the call.")
+        stopSelf()
+    }
+
     private fun postScamNotification(verdict: ScamEngine.Verdict, firstFlag: String) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -590,8 +623,20 @@ class MicListenService : Service() {
                 this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val hangUpIntent = Intent(this, MicListenService::class.java).apply {
+                action = ACTION_HANG_UP
+            }
+            val hangUpPending = PendingIntent.getService(
+                this, 1, hangUpIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
             val text = if (firstFlag.isNotEmpty()) "${verdict.score} — $firstFlag" else verdict.score
             val notif = NotificationCompat.Builder(this, CHANNEL_SCAM)
+                .addAction(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    getString(R.string.notif_hangup),
+                    hangUpPending
+                )
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)
                 .setContentTitle(getString(R.string.notif_scam_title))
                 .setContentText(text)
