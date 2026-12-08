@@ -573,10 +573,16 @@ class MicListenService : Service() {
      * the dialer to end the call itself.
      */
     private fun handleHangUp() {
-        try {
-            val telecom = getSystemService(TELECOM_SERVICE) as? android.telecom.TelecomManager
-            telecom?.endCall()
-        } catch (ignored: Exception) {
+        // TelecomManager.endCall() exists only from API 28 and needs the
+        // default-dialer role for a normal app — on API 26/27 (our
+        // minSdk) calling it would throw NoSuchMethodError, which a
+        // catch (Exception) would NOT catch, so guard the SDK first.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val telecom = getSystemService(TELECOM_SERVICE) as? android.telecom.TelecomManager
+                telecom?.endCall()
+            } catch (ignored: Exception) {
+            }
         }
         try {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
