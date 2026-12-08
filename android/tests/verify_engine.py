@@ -14,17 +14,17 @@ import sys
 
 RULES = [
     # English
-    ("otp|one time password|verification code",
+    (r"\botp\b|\bone time password\b|\bverification code\b",
      "An OTP is being requested — a real bank or company never asks for an OTP on a call", 40),
-    ("block|blocked|freeze|suspend|close.*account|urgent|immediately|within.*hour|2 hours|today itself",
+    (r"\bblock\b|\bblocked\b|\bfreeze\b|\bsuspend\b|\bclose\b.*\baccount\b|\burgent\b|\bimmediately\b|\bwithin\b.*\bhour\b|\b2 hours\b|\btoday itself",
      "Urgency / threat — “account blocked” used to rush you", 25),
-    ("do not tell|don.t tell|secret|confidential|don.t inform",
+    (r"\bdo not tell\b|\bdon.t tell\b|\bsecret\b|\bconfidential\b|\bdon.t inform",
      "“Do not tell anyone” — isolation tactic", 20),
-    ("password|pin|card number|cvv|bank detail|account number",
+    (r"\bpassword\b|\bpin\b|\bcard number\b|\bcvv\b|\bbank detail\b|\baccount number",
      "Password, PIN, or card details are being requested", 30),
-    ("prize|won|lottery|gift|offer.*expire|click.*link|download.*app|anydesk|teamviewer",
+    (r"\bprize\b|\bwon\b|\blottery\b|\bgift\b|\boffer\b.*\bexpire\b|\bclick\b.*\blink\b|\bdownload\b.*\bapp\b|\banydesk\b|\bteamviewer",
      "Prize, link, or remote-access app — common scam pattern", 25),
-    ("police|arrest|legal|case|fine",
+    (r"\bpolice\b|\barrest\b|\blegal\b|\bpolice case\b|\bcourt case\b|\bcase filed\b|\bfiled a case\b|\bpay a fine\b|\bpay\b.*\bfine\b|\bfine of\b|\bpenalty\b",
      "Police / legal threat — fear tactic", 20),
     # Hindi (Devanagari)
     ("ओटीपी|वन टाइम पासवर्ड|सत्यापन कोड",
@@ -40,15 +40,15 @@ RULES = [
     ("पुलिस|गिरफ्तार|कानूनी|केस|जुर्माना|एफआईआर",
      "Police / legal threat — fear tactic", 20),
     # Roman Hinglish (non-overlapping with English by design)
-    ("band ho jayega|band ho jaega|turant|abhi|jaldi|do ghante",
+    (r"\bband ho jayega\b|\bband ho jaega\b|\bturant\b|\babhi\b|\bjaldi\b|\bdo ghante",
      "Urgency / threat — “account will be closed” used to rush you", 25),
-    ("kisi ko mat|mat batana",
+    (r"\bkisi ko mat\b|\bmat batana",
      "“Do not tell anyone” — isolation tactic", 20),
-    ("khata number|bank khata",
+    (r"\bkhata number\b|\bbank khata",
      "Account details are being requested", 30),
-    ("inaam|jeet gaye",
+    (r"\binaam\b|\bjeet gaye",
      "Prize lure — common scam pattern", 25),
-    ("giraftar|kanuni|jurmana|challan",
+    (r"\bgiraftar\b|\bkanuni\b|\bjurmana\b|\bchallan",
      "Legal threat — fear tactic", 20),
 ]
 
@@ -106,6 +106,27 @@ results.append(check("Police threat only", "police case ho jayega, fine bharna p
                      "scam", 25, 1))
 results.append(check("Benign chat", "hello, how are you, see you tomorrow",
                      "safe", 5, 0))
+# Fix 1 (2026-12-08): word boundaries + bare "fine"/"case" dropped.
+# "I am fine" was 25% SCAM with a police flag; "just in case" tripped
+# the same rule. Both must now be LOW RISK.
+results.append(check('"I am fine" must NOT flag (emulator case)',
+                     "Hello, this is Aarav calling from college. I am fine, I will come home on Sunday for dinner.",
+                     "safe", 5, 0))
+results.append(check('"just in case" must NOT flag',
+                     "just in case you need anything, call me back tomorrow",
+                     "safe", 5, 0))
+results.append(check('"fine condition" must NOT flag',
+                     "your account is in fine condition, no action needed",
+                     "safe", 5, 0))
+results.append(check('"pin" inside "shipping" must NOT flag',
+                     "your shipping order will arrive tomorrow",
+                     "safe", 5, 0))
+results.append(check('Police threat still flags ("police case")',
+                     "police case ho jayega, fine bharna padega",
+                     "scam", 25, 1))
+results.append(check('"pay a fine" still flags with police context',
+                     "pay a fine of 500 rupees or the police will arrest you",
+                     "scam", 25, 1))
 
 print()
 if all(results):

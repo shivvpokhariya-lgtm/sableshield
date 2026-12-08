@@ -25,34 +25,40 @@ object ScamEngine {
     // regex -> flag text -> score weight
     private data class Rule(val pattern: String, val flag: String, val weight: Int)
 
+    // Word boundaries (\b) on every single-word alternative, so a
+    // trigger never matches inside another word ("pin" in "shipping",
+    // "won" in "wonderful", "case" in "showcase"). Two bare words are
+    // dropped entirely because a boundary cannot save them: "fine"
+    // also means "I am fine", and "case" also means "just in case" —
+    // both now need penalty/legal context ("pay a fine", "police case").
     private val englishRules = listOf(
         Rule(
-            "otp|one time password|verification code",
+            "\\botp\\b|\\bone time password\\b|\\bverification code\\b",
             "An OTP is being requested — a real bank or company never asks for an OTP on a call",
             40
         ),
         Rule(
-            "block|blocked|freeze|suspend|close.*account|urgent|immediately|within.*hour|2 hours|today itself",
+            "\\bblock\\b|\\bblocked\\b|\\bfreeze\\b|\\bsuspend\\b|\\bclose\\b.*\\baccount\\b|\\burgent\\b|\\bimmediately\\b|\\bwithin\\b.*\\bhour\\b|\\b2 hours\\b|\\btoday itself\\b",
             "Urgency / threat — “account blocked” used to rush you",
             25
         ),
         Rule(
-            "do not tell|don.t tell|secret|confidential|don.t inform",
+            "\\bdo not tell\\b|\\bdon.t tell\\b|\\bsecret\\b|\\bconfidential\\b|\\bdon.t inform\\b",
             "“Do not tell anyone” — isolation tactic",
             20
         ),
         Rule(
-            "password|pin|card number|cvv|bank detail|account number",
+            "\\bpassword\\b|\\bpin\\b|\\bcard number\\b|\\bcvv\\b|\\bbank detail\\b|\\baccount number\\b",
             "Password, PIN, or card details are being requested",
             30
         ),
         Rule(
-            "prize|won|lottery|gift|offer.*expire|click.*link|download.*app|anydesk|teamviewer",
+            "\\bprize\\b|\\bwon\\b|\\blottery\\b|\\bgift\\b|\\boffer\\b.*\\bexpire\\b|\\bclick\\b.*\\blink\\b|\\bdownload\\b.*\\bapp\\b|\\banydesk\\b|\\bteamviewer\\b",
             "Prize, link, or remote-access app — common scam pattern",
             25
         ),
         Rule(
-            "police|arrest|legal|case|fine",
+            "\\bpolice\\b|\\barrest\\b|\\blegal\\b|\\bpolice case\\b|\\bcourt case\\b|\\bcase filed\\b|\\bfiled a case\\b|\\bpay a fine\\b|\\bpay\\b.*\\bfine\\b|\\bfine of\\b|\\bpenalty\\b",
             "Police / legal threat — fear tactic",
             20
         )
@@ -94,29 +100,32 @@ object ScamEngine {
 
     // Roman Hinglish — only patterns that do NOT overlap the English set,
     // so one scam line is never double-counted.
+    // Roman Hinglish: \b on single words (Devanagari rules above keep
+    // no \b — Java's \b is ASCII-only and would break Devanagari
+    // matching; those words are unambiguous on their own).
     private val hinglishRules = listOf(
         Rule(
-            "band ho jayega|band ho jaega|turant|abhi|jaldi|do ghante",
+            "\\bband ho jayega\\b|\\bband ho jaega\\b|\\bturant\\b|\\babhi\\b|\\bjaldi\\b|\\bdo ghante\\b",
             "Urgency / threat — “account will be closed” used to rush you",
             25
         ),
         Rule(
-            "kisi ko mat|mat batana",
+            "\\bkisi ko mat\\b|\\bmat batana\\b",
             "“Do not tell anyone” — isolation tactic",
             20
         ),
         Rule(
-            "khata number|bank khata",
+            "\\bkhata number\\b|\\bbank khata\\b",
             "Account details are being requested",
             30
         ),
         Rule(
-            "inaam|jeet gaye",
+            "\\binaam\\b|\\bjeet gaye\\b",
             "Prize lure — common scam pattern",
             25
         ),
         Rule(
-            "giraftar|kanuni|jurmana|challan",
+            "\\bgiraftar\\b|\\bkanuni\\b|\\bjurmana\\b|\\bchallan\\b",
             "Legal threat — fear tactic",
             20
         )
