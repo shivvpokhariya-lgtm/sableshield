@@ -1,11 +1,13 @@
 package com.sableshield.app
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -21,29 +23,34 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
+import androidx.core.content.ContextCompat
 
 /**
  * Foreground mic service. Listens through the MICROPHONE while the call
  * is on speaker — that is the only audio path Android gives a third-party
- * app. Audio is transcribed ON-DEVICE by Vosk and never leaves the phone;
- * only transcript text is analysed in memory, then discarded.
+ * app. Audio is transcribed ON-DEVICE by Shruti (Udgam Labs) on the
+ * native Cactus engine and never leaves the phone; transcript text is
+ * analysed in memory and saved ON-DEVICE ONLY (see CallTranscriptStore),
+ * never sent to any server.
  *
- * Language modes (EXTRA_LANG):
- *  - "en": English model only (also catches Roman Hinglish through the
- *    engine's Hinglish patterns).
- *  - "hi": Hindi model only (Devanagari output).
- *  - "auto": BOTH models decode the same mic stream in parallel — the
- *    English model hears English + Roman Hinglish, the Hindi model hears
- *    Devanagari Hindi. Whichever model produces text wins that line.
+ * Language modes (EXTRA_LANG) — a HINT to the one Shruti model, which
+ * hears Hindi, English and Hinglish together:
+ *  - "en": force English (only for speech that is entirely English).
+ *  - "hi": force Hindi (Devanagari output).
+ *  - "auto": detect the language — Hindi, English and Hinglish in one
+ *    stream, which is what the model does best.
+ *
+ * Transcript storage (Agent C): every final chunk is appended to
+ * transcripts/<callId>.txt the moment it arrives
+ * (CallTranscriptStore), so a crash or kill mid-call still leaves all
+ * chunks up to that point on disk. Audio itself is never stored.
  *
  * Silence rule: while listening, NOTHING appears on the call screen.
- * The overlay banner is created hidden and slides in only the moment
- * the first scam pattern is found, together with a heads-up
- * notification reading "This is likely to be a scam". The mandatory
- * foreground-service notification stays low-priority and silent.
+ * The overlay banner shows "listening" from call start and slides in
+ * again as the scam warning the moment the first scam pattern is
+ * found, together with a heads-up notification reading "This is likely
+ * to be a scam". The mandatory foreground-service notification stays
+ * low-priority and silent.
  */
 class MicListenService : Service() {
 
@@ -53,14 +60,27 @@ class MicListenService : Service() {
         const val ACTION_STATUS = "com.sableshield.app.ACTION_STATUS"
         const val EXTRA_TEXT = "text"
         const val EXTRA_LANG = "lang"
+        // Agent C, additive extras — the ACTION_* / EXTRA_TEXT contract
+        // is unchanged; receivers that ignore these still work.
+        const val EXTRA_CALL_ID = "call_id"
+        const val EXTRA_FLAG = "flag" // "SCAM" or "SAFE", on ACTION_FINAL only
         const val CHANNEL_LISTEN = "sableshield_listen"
         const val CHANNEL_SCAM = "sableshield_scam"
         const val NOTIF_ID = 1001
         const val NOTIF_SCAM_ID = 2002
         const val SAMPLE_RATE = 16000
+        // Unmistakable vibration: vibrate 500ms, pause 200ms, vibrate
+        // 500ms, pause 200ms, vibrate 500ms. Used both on the scam
+        // channel (Android 8+) and on the notification itself (pre-8).
+        val VIBRATE_PATTERN = longArrayOf(0, 500, 200, 500, 200, 500)
 
         fun startIntent(context: Context, lang: String): Intent =
             Intent(context, MicListenService::class.java).putExtra(EXTRA_LANG, lang)
+
+        /** True while the service is up — the receiver reads this (same
+         * process) to avoid re-starting a service that is already live. */
+        @Volatile
+        var isRunning = false
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -69,8 +89,12 @@ class MicListenService : Service() {
     @Volatile private var recording = false
     private var recordThread: Thread? = null
     private var audioRecord: AudioRecord? = null
-    private var models: List<Model> = emptyList()
-    private var recognizers: List<Recognizer> = emptyList()
+    private var recognizer: ShrutiRecognizer? = null
+    private var lastDecodeError: String = ""
+    // Model-install state: true while a mid-call install is in flight.
+    private var installInFlight = false
+    // First partial transcript received — proof the mic is capturing speech.
+    private var micLiveLogged = false
     private var lastPartial: String = ""
 
     // Delivery signal (pace + volume) and the 20-second silence rule.
@@ -89,6 +113,18 @@ class MicListenService : Service() {
                     silenceNoted = true
                     broadcastStatus("Still listening — 20 seconds with no speech. Detection stays on for the whole call.")
                 }
+                // Agent C — 10-second verdict safety net. Shruti only commits
+                // a final chunk after a pause, so unbroken speech could
+                // delay the first final past 10s. If no scam has been
+                // flagged yet and the live partial already contains a
+                // scam pattern, warn on the partial now — the next final
+                // chunk re-scores the same words and confirms moments
+                // later. A partial only ever matches a whole spoken
+                // pattern word (e.g. "otp", "blocked"), never a fragment.
+                if (!scamNotified && lastPartial.isNotEmpty()) {
+                    val partialVerdict = ScamEngine.analyze(lastPartial)
+                    if (partialVerdict.type == "scam") showScamWarning(partialVerdict)
+                }
                 mainHandler.postDelayed(this, 5000)
             }
         }
@@ -99,8 +135,17 @@ class MicListenService : Service() {
     private var windowManager: WindowManager? = null
     private var overlayView: TextView? = null
     private var overlayVisible = false
+    private var overlayScamShown = false
     private var scamNotified = false
     private var gemmaFired = false
+
+    // Agent C — per-call record. callStartedMs is the verdict clock:
+    // the first scam flag must land within 10s of the call starting
+    // when scam speech is present (see onFinalText + the partial
+    // safety net in silenceRunnable).
+    private var callId: String = ""
+    private var callStartedMs: Long = 0L
+    private var callMeta: CallTranscriptStore.CallMeta? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -130,6 +175,17 @@ class MicListenService : Service() {
         lastPartial = ""
         scamNotified = false
         gemmaFired = false
+        overlayScamShown = false
+        // Agent C: open the per-call record before listening starts.
+        // The number (if known) comes from CallStateReceiver, which
+        // saved it to prefs on RINGING.
+        callId = CallTranscriptStore.newCallId()
+        callStartedMs = System.currentTimeMillis()
+        val callNumber = getSharedPreferences("sableshield", Context.MODE_PRIVATE)
+            .getString("last_caller", null)
+        callMeta = CallTranscriptStore.startCall(this, callId, callNumber, lang)
+        getSharedPreferences("sableshield", Context.MODE_PRIVATE).edit()
+            .putString("current_call_id", callId).apply()
         // FIX (2026-10-30): the banner used to be created HIDDEN and only
         // appeared on the first scam flag, so on a real call the user saw
         // nothing and concluded listening never started. It now shows
@@ -137,54 +193,101 @@ class MicListenService : Service() {
         // warning when a pattern is found.
         createListeningOverlay()
 
-        val wanted = when (lang) {
-            ModelDownloader.LANG_HI -> listOf(ModelDownloader.LANG_HI)
-            ModelDownloader.LANG_EN -> listOf(ModelDownloader.LANG_EN)
-            else -> listOf(ModelDownloader.LANG_EN, ModelDownloader.LANG_HI)
+        isRunning = true
+        installInFlight = false
+        micLiveLogged = false
+        CallDiagnostics.log(this, "SERVICE_STARTED lang=$lang")
+        // The model is bundled with the app. If it is not ready, do NOT
+        // silently stopSelf (the old bug — indistinguishable from
+        // "auto-start never happened"). Stay up, install it mid-call
+        // from the bundled asset, and start listening the moment it is
+        // ready. Only the call ending (IDLE) or Stop ends the service.
+        if (!ModelDownloader.isReady(this)) {
+            installInFlight = true
+            broadcastStatus("Voice model not ready — installing it now, listening starts as soon as it is ready.")
+            CallDiagnostics.log(this, "SERVICE model check lang=$lang ready=false — installing bundled model mid-call")
+            updateForegroundNotification("SableShield — installing voice model…")
+            installModelThenListen(lang)
+            return START_STICKY
         }
-        val ready = wanted.filter { ModelDownloader.isDownloaded(this, it) }
-        if (ready.isEmpty()) {
-            broadcastStatus("Voice model not found — tap Download first (Auto needs English and/or Hindi).")
-            stopSelf()
-            return START_NOT_STICKY
+        CallDiagnostics.log(this, "SERVICE model check lang=$lang ready=true")
+        startRecording(lang)
+        return START_STICKY
+    }
+
+    /** Mid-call model install (Agent B structure, Shruti model): bundled
+     * asset only — there is no network download any more, so a failure
+     * here means the APK itself is broken, and the service stays up
+     * with an honest status instead of silently dying. */
+    private fun installModelThenListen(lang: String) {
+        ModelDownloader.installBundled(this, lang) { ok, msg ->
+            if (!installInFlight) return@installBundled // call ended mid-install
+            installInFlight = false
+            if (ok) {
+                CallDiagnostics.log(this, "MODEL_INSTALLED bundled")
+                broadcastStatus("Voice model ready — listening now.")
+                updateForegroundNotification(getString(R.string.notif_text))
+                startRecording(lang)
+            } else {
+                CallDiagnostics.log(this, "MODEL_INSTALL_FAILED: $msg")
+                broadcastStatus("Voice model could not be installed ($msg) — open the app to set it up, then call again.")
+                updateForegroundNotification("SableShield — voice model missing. Open the app to install it.")
+            }
         }
+    }
+
+    /** The recogniser loop — Shruti (Agent A), extracted so the
+     * mid-call-install path can call it the moment the model is ready.
+     * Contracts kept: ACTION_PARTIAL / ACTION_FINAL / ACTION_STATUS
+     * broadcasts, ScamEngine untouched. */
+    private fun startRecording(lang: String) {
+        // (Re)arm the 20-second silence note: in the mid-call-install
+        // path the runnable posted by onStartCommand already ran once
+        // while recording was still false.
+        mainHandler.removeCallbacks(silenceRunnable)
+        mainHandler.postDelayed(silenceRunnable, 5000)
         broadcastStatus("LIVE — listening ($lang). Keep the call on speaker.")
         recording = true
         recordThread = Thread {
-            try {
-                // FIX (2026-10-30): load each language separately. The old
-                // code loaded all models in one map{} — one broken model
-                // (e.g. a partial download throwing ENOENT) killed the
-                // whole service silently. Now a broken language is reported
-                // by name and the other language keeps listening.
-                val loadedModels = mutableListOf<Model>()
-                val loadedLangs = mutableListOf<String>()
-                for (langCode in ready) {
-                    try {
-                        loadedModels.add(Model(ModelDownloader.modelDir(this, langCode).absolutePath))
-                        loadedLangs.add(langCode)
-                    } catch (e: Exception) {
-                        val missing = ModelDownloader.missingFiles(
-                            ModelDownloader.modelDir(this, langCode)
-                        )
-                        broadcastStatus(
-                            "Model ($langCode) failed to load (${e.message}" +
-                                (if (missing.isNotEmpty()) "; missing: ${missing.joinToString(", ")}" else "") +
-                                ") — re-download it from the app."
-                        )
+            val rec = ShrutiRecognizer(this, lang)
+            recognizer = rec
+            // Load on this thread: it runs the size + SHA-256 self-test,
+            // so a corrupt install is reported BY NAME instead of the old
+            // silent ENOENT death. Never silently stop.
+            if (!rec.load()) {
+                broadcastStatus("${rec.loadError} — open the app to set the model up again.")
+                CallDiagnostics.log(this, "MODEL_LOAD_FAILED: ${rec.loadError}")
+                mainHandler.post { stopSelf() }
+                return@Thread
+            }
+            val listener = object : ShrutiRecognizer.Listener {
+                override fun onPartial(text: String) {
+                    if (text != lastPartial) {
+                        lastPartial = text
+                        lastSpeechMs = System.currentTimeMillis()
+                        if (!micLiveLogged) {
+                            micLiveLogged = true
+                            CallDiagnostics.log(this@MicListenService, "MIC_LIVE first speech captured — mic + model working")
+                        }
+                        broadcast(ACTION_PARTIAL, text)
                     }
                 }
-                if (loadedModels.isEmpty()) {
-                    broadcastStatus("Voice model files are incomplete — tap Download in the app to re-download, then call again.")
-                    mainHandler.post { stopSelf() }
-                    return@Thread
+
+                override fun onFinal(text: String) = onFinalText(text)
+
+                override fun onError(message: String) {
+                    if (message != lastDecodeError) {
+                        lastDecodeError = message
+                        broadcastStatus(message)
+                    }
                 }
-                if (loadedLangs.size < ready.size) {
-                    broadcastStatus("Listening with ${loadedLangs.joinToString(", ")} only.")
-                }
-                val loadedRecognizers = loadedModels.map { Recognizer(it, SAMPLE_RATE.toFloat()) }
-                models = loadedModels
-                recognizers = loadedRecognizers
+            }
+            if (!rec.startStream(listener)) {
+                broadcastStatus("Speech recognition is already running — call again.")
+                mainHandler.post { stopSelf() }
+                return@Thread
+            }
+            try {
                 val minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
@@ -204,16 +307,21 @@ class MicListenService : Service() {
                 audioRecord = recorder
                 if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                     broadcastStatus("Mic did not start — check the permission.")
+                    CallDiagnostics.log(this, "MIC_INIT_FAILED recorder not initialised")
                     mainHandler.post { stopSelf() }
                     return@Thread
                 }
                 recorder.startRecording()
+                CallDiagnostics.log(this, "MIC_STARTED recording at ${SAMPLE_RATE}Hz")
                 val buf = ByteArray(4096)
+                val pcm = ShortArray(2048)
                 while (recording) {
                     val n = recorder.read(buf, 0, buf.size)
                     if (n <= 0) continue
                     // Delivery signal: sum of squares of this chunk's
-                    // 16-bit samples, for the pace + volume note.
+                    // 16-bit samples, for the pace + volume note. The
+                    // same pass converts bytes to the shorts Shruti
+                    // decodes — one loop, not two.
                     try {
                         var s = 0.0
                         var i = 0
@@ -221,6 +329,7 @@ class MicListenService : Service() {
                             var sample = (buf[i].toInt() and 0xFF) or
                                 (buf[i + 1].toInt() shl 8)
                             if (sample >= 32768) sample -= 65536
+                            pcm[i / 2] = sample.toShort()
                             s += sample.toDouble() * sample.toDouble()
                             i += 2
                         }
@@ -228,48 +337,61 @@ class MicListenService : Service() {
                         chunkSamples += n / 2
                     } catch (ignored: Exception) {
                     }
-                    for (rec in loadedRecognizers) {
-                        try {
-                            if (rec.acceptWaveForm(buf, n)) {
-                                val text = try {
-                                    JSONObject(rec.result).optString("text", "")
-                                } catch (e: Exception) {
-                                    ""
-                                }
-                                if (text.isNotEmpty()) onFinalText(text)
-                            } else {
-                                val partial = try {
-                                    JSONObject(rec.partialResult).optString("partial", "")
-                                } catch (e: Exception) {
-                                    ""
-                                }
-                                if (partial.isNotEmpty() && partial != lastPartial) {
-                                    lastPartial = partial
-                                    lastSpeechMs = System.currentTimeMillis()
-                                    broadcast(ACTION_PARTIAL, partial)
-                                }
-                            }
-                        } catch (ignored: Exception) {
-                        }
-                    }
+                    rec.processChunk(pcm, n / 2)
                 }
-                // Trailing words when the loop stops.
-                for (rec in loadedRecognizers) {
-                    try {
-                        val tail = JSONObject(rec.finalResult).optString("text", "")
-                        if (tail.isNotEmpty()) onFinalText(tail)
-                    } catch (ignored: Exception) {
-                    }
+                // Trailing words when the loop stops: the recogniser
+                // flushes its partial second and returns the tail.
+                try {
+                    val tail = rec.stopStream()
+                    if (tail.isNotEmpty()) onFinalText(tail)
+                } catch (ignored: Exception) {
                 }
+                rec.close()
             } catch (e: SecurityException) {
                 broadcastStatus("Mic permission missing — grant it and try again.")
+                CallDiagnostics.log(this, "MIC_FAILED SecurityException: ${e.message}")
                 mainHandler.post { stopSelf() }
             } catch (e: Exception) {
-                broadcastStatus("Model load failed: ${e.message}")
+                broadcastStatus("Listening failed: ${e.message}")
+                CallDiagnostics.log(this, "SERVICE_FAILED ${e.javaClass.simpleName}: ${e.message}")
                 mainHandler.post { stopSelf() }
             }
         }.apply { start() }
-        return START_STICKY
+    }
+
+    /** Same foreground notification, new text — e.g. "installing model". */
+    private fun updateForegroundNotification(text: String) {
+        try {
+            startForegroundWithText(text)
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun startForegroundWithText(text: String) {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CHANNEL_LISTEN,
+                getString(R.string.notif_channel),
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(ch)
+        }
+        val notif = NotificationCompat.Builder(this, CHANNEL_LISTEN)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle(getString(R.string.notif_title))
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setSilent(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIF_ID, notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
     }
 
     private fun startForegroundNotification() {
@@ -319,7 +441,20 @@ class MicListenService : Service() {
         lastFinalMs = System.currentTimeMillis()
         chunkEnergy = 0.0
         chunkSamples = 0L
-        broadcast(ACTION_FINAL, text)
+        // Agent C — 10-SECOND VERDICT PATH: the transcript is scored
+        // incrementally on EVERY final chunk (never only at call end),
+        // so a scam line is flagged the moment Shruti finalises it.
+        // Per-chunk flag first (line-level), then the incremental save
+        // BEFORE the broadcast, so the file on disk is never behind
+        // what the UI shows.
+        val chunkFlag = if (ScamEngine.analyze(text).type == "scam") "SCAM" else "SAFE"
+        val meta = callMeta
+        if (meta != null) {
+            CallTranscriptStore.appendChunk(this, callId, text, chunkFlag)
+            meta.chunkCount += 1
+            if (chunkFlag == "SCAM") meta.scamChunkCount += 1
+        }
+        broadcast(ACTION_FINAL, text, chunkFlag)
         val verdict = ScamEngine.analyze(serviceTranscript.toString())
         if (verdict.type == "scam") showScamWarning(verdict)
     }
@@ -347,8 +482,14 @@ class MicListenService : Service() {
             overlayView?.let { view ->
                 view.text = "This is likely to be a scam\n${verdict.score}\n$firstFlag"
                 view.setBackgroundColor(Color.parseColor("#800020"))
-                if (!overlayVisible) {
-                    overlayVisible = true
+                // Agent C: the listening banner is already visible from
+                // call start, so the old `if (!overlayVisible)` slide-in
+                // never ran on a scam flag — the banner just changed
+                // colour silently. On the FIRST scam flag it now slides
+                // in again from the top, so the user SEES the moment it
+                // flips from "listening" to "scam".
+                if (!overlayScamShown) {
+                    overlayScamShown = true
                     view.visibility = TextView.VISIBLE
                     view.translationY = -300f
                     view.alpha = 0f
@@ -358,10 +499,13 @@ class MicListenService : Service() {
                         .setDuration(400)
                         .start()
                 }
+                overlayVisible = true
             }
         }
         if (!scamNotified) {
             scamNotified = true
+            val elapsedSec = (System.currentTimeMillis() - callStartedMs) / 1000
+            broadcastStatus("Scam verdict ${elapsedSec}s into the call — warning sent.")
             postScamNotification(verdict, firstFlag)
         }
         if (!gemmaFired) {
@@ -386,15 +530,57 @@ class MicListenService : Service() {
         }
     }
 
+    /**
+     * Agent C — the scam notification, rewritten to actually interrupt:
+     *
+     *  - Channel: HIGH importance, its OWN name ("Scam warnings" —
+     *    the old code reused the low-priority listen channel's name
+     *    "Call protection" for this channel, so it read as the quiet
+     *    listening channel in Settings). NOTE: Android freezes a
+     *    channel's name/importance at first creation, so a phone that
+     *    already ran the old build keeps the old name until the app is
+     *    reinstalled or its data cleared.
+     *  - Vibration: unmistakable pattern (500ms on, 200ms off, x3) set
+     *    BOTH on the channel (Android 8+, where the channel governs)
+     *    and on the notification (pre-8). setBypassDnd lets it break
+     *    through Do Not Disturb. NOT silent: no setSilent(true), the
+     *    default notification sound still plays.
+     *  - Heads-up / sliding: PRIORITY_HIGH + CATEGORY_CALL +
+     *    setFullScreenIntent (USE_FULL_SCREEN_INTENT is declared in the
+     *    manifest; on Android 14+ the user must also allow full-screen
+     *    notifications in system settings, otherwise it still arrives
+     *    as a heads-up banner instead of taking over the screen).
+     *  - POST_NOTIFICATIONS denied (Android 13+): notify() silently
+     *    does nothing, so the denial is surfaced in-app via a status
+     *    broadcast instead — MainActivity shows the warning banner and
+     *    the overlay banner still warns over the call screen.
+     */
     private fun postScamNotification(verdict: ScamEngine.Verdict, firstFlag: String) {
         try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    this, android.Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                broadcastStatus(
+                    "Notifications are OFF — scam warnings cannot pop up or vibrate. " +
+                        "Turn them on in the app; the on-screen banner still warns you."
+                )
+                return
+            }
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val ch = NotificationChannel(
                     CHANNEL_SCAM,
-                    getString(R.string.notif_channel),
+                    getString(R.string.notif_scam_channel),
                     NotificationManager.IMPORTANCE_HIGH
-                )
+                ).apply {
+                    description = getString(R.string.notif_scam_channel_desc)
+                    enableVibration(true)
+                    vibrationPattern = VIBRATE_PATTERN
+                    setBypassDnd(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
                 nm.createNotificationChannel(ch)
             }
             val open = Intent(this, MainActivity::class.java).apply {
@@ -411,7 +597,10 @@ class MicListenService : Service() {
                 .setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVibrate(VIBRATE_PATTERN)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setFullScreenIntent(pending, true)
                 .setContentIntent(pending)
                 .setAutoCancel(true)
                 .build()
@@ -463,25 +652,19 @@ class MicListenService : Service() {
         } catch (ignored: Exception) {
         }
         audioRecord = null
-        for (rec in recognizers) {
-            try {
-                rec.close()
-            } catch (ignored: Exception) {
-            }
+        try {
+            recognizer?.close()
+        } catch (ignored: Exception) {
         }
-        recognizers = emptyList()
-        for (model in models) {
-            try {
-                model.close()
-            } catch (ignored: Exception) {
-            }
-        }
-        models = emptyList()
+        recognizer = null
         recordThread = null
     }
 
-    private fun broadcast(action: String, text: String) {
-        val i = Intent(action).putExtra(EXTRA_TEXT, text)
+    private fun broadcast(action: String, text: String, flag: String? = null) {
+        val i = Intent(action)
+            .putExtra(EXTRA_TEXT, text)
+            .putExtra(EXTRA_CALL_ID, callId)
+        if (flag != null) i.putExtra(EXTRA_FLAG, flag)
         i.setPackage(packageName)
         sendBroadcast(i)
     }
@@ -491,6 +674,26 @@ class MicListenService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(silenceRunnable)
         stopRecording()
+        isRunning = false
+        installInFlight = false
+        CallDiagnostics.log(this, "SERVICE_STOPPED")
+        // Agent C: finalise the per-call record (end time + final
+        // verdict). Chunks were already flushed per chunk, so a kill
+        // mid-call still leaves everything up to that point on disk;
+        // only this final stamp is lost if onDestroy never runs.
+        try {
+            val meta = callMeta
+            if (meta != null) {
+                val finalVerdict = ScamEngine.analyze(serviceTranscript.toString())
+                meta.endedAtMs = System.currentTimeMillis()
+                meta.finalType = finalVerdict.type
+                meta.finalScore = finalVerdict.score
+                CallTranscriptStore.finalizeCall(this, meta)
+                getSharedPreferences("sableshield", Context.MODE_PRIVATE).edit()
+                    .putString("last_call_id", callId).apply()
+            }
+        } catch (ignored: Exception) {
+        }
         try {
             overlayView?.let { windowManager?.removeView(it) }
         } catch (ignored: Exception) {
@@ -498,6 +701,7 @@ class MicListenService : Service() {
         overlayView = null
         windowManager = null
         overlayVisible = false
+        overlayScamShown = false
         super.onDestroy()
     }
 }

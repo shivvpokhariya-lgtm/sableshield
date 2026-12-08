@@ -4,14 +4,22 @@
 
   HONEST LIMIT: no third-party app can tap the cellular call audio stream.
   This app listens through the MICROPHONE while the call is on speaker.
-  It never records, stores, or transmits audio: Vosk runs on-device and
-  transcripts are analysed in memory, then discarded.
+  Audio is never transmitted anywhere: Shruti runs on-device and
+  transcripts are stored ON-DEVICE ONLY (in the app's private files,
+  never sent to any server) so the user can read back what was said.
+  The user can delete saved transcripts from the app.
 
-  Automatic start: on a call the receiver launches the translucent
-  trampoline activity (allowed from background only because the overlay
-  permission is granted); the trampoline starts the mic service from
-  the foreground and finishes at once, so the call screen never
-  changes. Without overlay permission, a tap-to-start notification
+  Automatic start: on RINGING the receiver warms the listener up, and
+  on OFFHOOK it fires again with the full-screen intent. The receiver
+  never starts the mic service itself (Android 14+ gives a
+  background-created mic service no mic access) — it opens the
+  translucent trampoline activity (direct start, works to Android 14)
+  and/or posts a full-screen-intent notification (the Android 15 path,
+  needs the user-granted full-screen-intent switch). Without either,
+  a high-priority tap-to-start notification is posted. A missing voice
+  model no longer blocks the auto path: the service installs it
+  mid-call. Every step is written to the call diagnostics log.
+  Without overlay permission, a tap-to-start notification
   is posted instead.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -24,8 +32,17 @@
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
     <!-- Contact names next to numbers in the recent-calls list. -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
-    <!-- Model download (one-time, ~40MB per language). -->
+    <!-- Network: Gemma confirmation only (user's own key, typed in-app).
+         Speech recognition is fully offline — the model is bundled. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Vibration for the scam warning (notification + channel pattern). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Battery optimisation: turning it off is a foreground-service
+         background-start exemption and stops the system deferring call
+         detection. The in-app checklist asks for it via the system
+         dialog. (Play Store policy restricts this permission for store
+         apps; this is a sideloaded APK, so it is used as documented.) -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Foreground mic service (Android 12+ / 14 rules). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />

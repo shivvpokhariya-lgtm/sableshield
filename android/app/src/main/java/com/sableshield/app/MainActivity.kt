@@ -22,13 +22,22 @@ import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import java.text.DateFormat
+import java.text.SimpleDateFormat
+import java.util.Locale
 import java.util.Date
 
 /**
@@ -49,7 +58,7 @@ import java.util.Date
  *     said, live Gemma 4 verdict. No key → rule-based verdict.
  *     The key is typed by the user and kept in private app prefs only.
  *  2. LIVE MIC / automatic calls — real call on speaker: on-device
- *     Vosk transcription (English / Hindi / Auto = both + Hinglish)
+ *     Shruti transcription (English / Hindi / Auto = detect, Hinglish included)
  *     + rule engine, live flags + verdict. On a real call the service
  *     starts automatically and stays silent until the first scam
  *     pattern slides a warning in over the call screen.
@@ -74,6 +83,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var reportNumberEdit: EditText
     private lateinit var permissionGate: View
     private lateinit var mainScroll: View
+    private lateinit var checklistContainer: LinearLayout
+    private lateinit var diagLogText: TextView
     private lateinit var demoCard: View
     private lateinit var demoTranscriptText: TextView
     private lateinit var demoVerdictText: TextView
@@ -82,6 +93,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var gateStatusText: TextView
 
     private val transcriptBuffer = StringBuilder()
+
+    // Agent C — live transcript + saved calls.
+    private lateinit var livePartialText: TextView
+    private lateinit var notifWarningText: TextView
+    private lateinit var btnEnableNotif: Button
+    private lateinit var savedCallsList: LinearLayout
+    private val liveLines = mutableListOf<CallTranscriptStore.TranscriptLine>()
+    private var currentCallId: String? = null
     private val handler = Handler(Looper.getMainLooper())
     private var flickerAnimator: ValueAnimator? = null
     private var demoRunnable: Runnable? = null
@@ -95,6 +114,7 @@ class MainActivity : AppCompatActivity() {
             )
             loadRecentCalls()
             refreshGate()
+            refreshChecklist()
         }
 
     private val serviceReceiver = object : BroadcastReceiver() {
@@ -102,17 +122,40 @@ class MainActivity : AppCompatActivity() {
             when (intent.action) {
                 MicListenService.ACTION_PARTIAL -> {
                     val p = intent.getStringExtra(MicListenService.EXTRA_TEXT) ?: ""
-                    if (p.isNotEmpty()) setStatus("Listening: $p")
+                    intent.getStringExtra(MicListenService.EXTRA_CALL_ID)?.let { currentCallId = it }
+                    if (p.isNotEmpty()) {
+                        setStatus("Listening: $p")
+                        livePartialText.text = "Listening… $p"
+                        livePartialText.visibility = View.VISIBLE
+                    }
                 }
                 MicListenService.ACTION_FINAL -> {
                     val text = intent.getStringExtra(MicListenService.EXTRA_TEXT) ?: ""
                     if (text.isEmpty()) return
+                    intent.getStringExtra(MicListenService.EXTRA_CALL_ID)?.let { currentCallId = it }
+                    val flag = intent.getStringExtra(MicListenService.EXTRA_FLAG)
+                        ?: if (ScamEngine.analyze(text).type == "scam") "SCAM" else "SAFE"
+                    livePartialText.visibility = View.GONE
+                    liveLines.add(
+                        CallTranscriptStore.TranscriptLine(
+                            CallTranscriptStore.timeLabel(System.currentTimeMillis()),
+                            flag,
+                            text
+                        )
+                    )
+                    renderTranscript()
                     transcriptBuffer.append(text).append(" ")
-                    transcriptText.text = transcriptBuffer.toString()
                     showVerdict(ScamEngine.analyze(transcriptBuffer.toString()), via = "rules (on-device)")
                 }
                 MicListenService.ACTION_STATUS -> {
-                    setStatus(intent.getStringExtra(MicListenService.EXTRA_TEXT) ?: "")
+                    val text = intent.getStringExtra(MicListenService.EXTRA_TEXT) ?: ""
+                    if (text.startsWith("DIAG:")) {
+                        // Diagnostic step — show it in the diagnostics
+                        // box, not the user-facing status line.
+                        refreshDiagnostics()
+                    } else {
+                        setStatus(text)
+                    }
                 }
             }
         }
@@ -135,6 +178,12 @@ class MainActivity : AppCompatActivity() {
         reportNumberEdit = findViewById(R.id.reportNumberEdit)
         permissionGate = findViewById(R.id.permissionGate)
         mainScroll = findViewById(R.id.mainScroll)
+        checklistContainer = findViewById(R.id.checklistContainer)
+        diagLogText = findViewById(R.id.diagLogText)
+        livePartialText = findViewById(R.id.livePartialText)
+        notifWarningText = findViewById(R.id.notifWarningText)
+        btnEnableNotif = findViewById(R.id.btnEnableNotif)
+        savedCallsList = findViewById(R.id.savedCallsList)
         demoCard = findViewById(R.id.demoCard)
         demoTranscriptText = findViewById(R.id.demoTranscriptText)
         demoVerdictText = findViewById(R.id.demoVerdictText)
@@ -159,7 +208,7 @@ class MainActivity : AppCompatActivity() {
                 else -> ModelDownloader.LANG_AUTO
             }
             prefs.edit().putString("lang", lang).apply()
-            setStatus("Language: $lang — the model download and listening will use this language.")
+            setStatus("Language: $lang — listening will use this language hint.")
         }
 
         findViewById<Button>(R.id.btnDownload).setOnClickListener { downloadModel() }
@@ -171,6 +220,23 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnRefreshCalls).setOnClickListener { loadRecentCalls() }
         findViewById<Button>(R.id.btnReport).setOnClickListener { reportNumber() }
         findViewById<Button>(R.id.btnHangUp).setOnClickListener { hangUp() }
+        findViewById<Button>(R.id.btnRefreshSaved).setOnClickListener { loadSavedCalls() }
+        btnEnableNotif.setOnClickListener {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) ||
+                    !prefs.getBoolean("notif_asked", false)
+                ) {
+                    prefs.edit().putBoolean("notif_asked", true).apply()
+                    permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                } else {
+                    startActivity(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        }
+                    )
+                }
+            }
+        }
         findViewById<Button>(R.id.btnReportScam).setOnClickListener { reportNumber() }
 
         // Start page buttons: optional demo, then the setup process
@@ -249,6 +315,10 @@ class MainActivity : AppCompatActivity() {
         )
         loadRecentCalls()
         refreshGate()
+        refreshChecklist()
+        checkNotifPermission()
+        restoreLiveTranscript()
+        loadSavedCalls()
         // FIX (2026-10-30): show the last call's scam report here. The
         // service saves it the moment a scam is detected (see
         // MicListenService.showScamWarning), so it survives the call
@@ -366,6 +436,7 @@ class MainActivity : AppCompatActivity() {
         mainScroll.visibility = View.VISIBLE
         hideGate()
         setStatus("Setup complete — SableShield guards every call.")
+        refreshChecklist()
         // DIRECT LISTENING: install the bundled voice model at once,
         // so a call after this needs no Download tap at all.
         installMissingModels()
@@ -446,6 +517,185 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- call auto-start checklist + diagnostics ----------
+
+    /**
+     * First-run checklist: every gate auto-start needs, checked live
+     * from CallStartGates (the same evaluation the receiver uses), each
+     * missing row deep-linking to the exact settings page that fixes it.
+     * Refreshed on every resume, so returning from a settings page
+     * updates the ticks with no second tap.
+     */
+    private fun refreshChecklist() {
+        if (!::checklistContainer.isInitialized) return
+        val gates = CallStartGates.evaluate(this)
+        checklistContainer.removeAllViews()
+        addChecklistRow(
+            "Microphone — listening needs it",
+            gates.mic,
+            "Grant the mic permission.",
+            "Grant"
+        ) { permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO)) }
+        addChecklistRow(
+            "Phone state — detects incoming and answered calls",
+            gates.phoneState,
+            "Grant phone-state permission, or no call is ever seen.",
+            "Grant"
+        ) { permissionLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE)) }
+        addChecklistRow(
+            "Notifications — call alerts and tap-to-start",
+            gates.notifications,
+            "Without it the fallback notification is invisible.",
+            "Grant"
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+            } else {
+                startActivity(CallStartGates.notificationSettingsIntent(this))
+            }
+        }
+        addChecklistRow(
+            "Display over other apps — auto-start + verdict banner",
+            gates.overlay,
+            "Needed to open the listener when a call starts.",
+            "Enable"
+        ) { startActivity(CallStartGates.overlaySettingsIntent(this)) }
+        if (!gates.overlay && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            addChecklistHint(
+                "If the overlay switch is greyed out, this is a sideloaded app under " +
+                    "\"restricted settings\": open App info → ⋮ → Allow restricted settings, then come back."
+            ) { startActivity(CallStartGates.appInfoIntent(this)) }
+        }
+        addChecklistRow(
+            "Full-screen intent — auto-start on Android 15",
+            gates.fullScreenIntent,
+            if (Build.VERSION.SDK_INT >= 34)
+                "Sideloaded apps have this OFF by default. Without it, Android 15 cannot open the listener on a call — only a tap notification appears."
+            else
+                "Not needed below Android 14.",
+            "Enable"
+        ) {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startActivity(CallStartGates.fullScreenIntentSettingsIntent(this))
+            }
+        }
+        addChecklistRow(
+            "Ignore battery optimisation — keeps call detection alive",
+            gates.batteryOptimizedIgnored,
+            "Without it the system may defer call detection, and the service cannot start from the background.",
+            "Allow"
+        ) { startActivity(CallStartGates.batterySettingsIntent(this)) }
+        addChecklistRow(
+            "Voice model ready" +
+                if (gates.modelMissing.isNotEmpty()) " (missing: ${gates.modelMissing.joinToString(", ")})" else "",
+            gates.modelReady,
+            "The model installs itself from the app; without it listening starts late, mid-call.",
+            "Install"
+        ) { installMissingModels { refreshChecklist() } }
+
+        val summary = TextView(this).apply {
+            text = if (gates.allReady) {
+                "Auto-start: READY — the next call starts listening by itself."
+            } else if (gates.autoStartPossible) {
+                "Auto-start: PARTIAL — calls will start listening, but fix the ✗ rows for the full path."
+            } else {
+                "Auto-start: NOT READY — fix the ✗ rows above, or calls will only show a tap notification."
+            }
+            textSize = 14f
+            setTextColor(
+                ContextCompat.getColor(
+                    this@MainActivity,
+                    if (gates.allReady) R.color.safe_text else R.color.flag
+                )
+            )
+            setPadding(0, dp(16), 0, 0)
+        }
+        checklistContainer.addView(summary)
+        refreshDiagnostics()
+    }
+
+    private fun addChecklistRow(
+        label: String,
+        ok: Boolean,
+        hint: String,
+        fixLabel: String,
+        onFix: () -> Unit
+    ) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        val mark = TextView(this).apply {
+            text = if (ok) "✓" else "✗"
+            textSize = 18f
+            setTextColor(
+                ContextCompat.getColor(
+                    this@MainActivity,
+                    if (ok) R.color.safe_text else R.color.flag
+                )
+            )
+        }
+        // NOTE: local must not be named `text` — inside apply{} that name
+        // resolves to the local being declared, not TextView.text, and
+        // fails to compile ("val cannot be reassigned").
+        val labelView = TextView(this).apply {
+            text = label + if (!ok) "\n$hint" else ""
+            textSize = 14f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text2))
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(12) }
+        }
+        row.addView(mark)
+        row.addView(labelView)
+        if (!ok) {
+            val fix = Button(this).apply {
+                text = fixLabel
+                textSize = 12f
+                setOnClickListener { onFix() }
+            }
+            row.addView(fix)
+        }
+        checklistContainer.addView(row)
+    }
+
+    /** Hint line with a button (e.g. the restricted-settings App info link). */
+    private fun addChecklistHint(hint: String, onOpen: () -> Unit) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        // NOTE: local must not be named `text` — see addChecklistRow above.
+        val hintView = TextView(this).apply {
+            text = hint
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(30) }
+        }
+        val open = Button(this).apply {
+            text = "App info"
+            textSize = 12f
+            setOnClickListener { onOpen() }
+        }
+        row.addView(hintView)
+        row.addView(open)
+        checklistContainer.addView(row)
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    /** Last call-start diagnostic lines, newest last. */
+    private fun refreshDiagnostics() {
+        if (!::diagLogText.isInitialized) return
+        val log = CallDiagnostics.read(this)
+        diagLogText.text = log.ifEmpty { getString(R.string.diag_empty) }
+    }
+
     private fun selectedLang(): String =
         when (langGroup.checkedRadioButtonId) {
             R.id.rbHindi -> ModelDownloader.LANG_HI
@@ -469,14 +719,14 @@ class MainActivity : AppCompatActivity() {
             val missing = listOf(ModelDownloader.LANG_EN, ModelDownloader.LANG_HI)
                 .filter { !ModelDownloader.isDownloaded(this, it) }
             if (missing.isEmpty()) {
-                setStatus("Models (English + Hindi) are already downloaded — tap Start.")
+                setStatus("Voice model is already set up — tap Start.")
                 return
             }
             downloadOneThenRest(missing)
             return
         }
         if (ModelDownloader.isDownloaded(this, lang)) {
-            setStatus("Model ($lang) is already downloaded — tap Start.")
+            setStatus("Voice model is already set up — tap Start.")
             return
         }
         setStatus("Downloading model ($lang, ~40MB)…")
@@ -568,6 +818,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startListeningService(lang: String) {
+        liveLines.clear()
+        livePartialText.visibility = View.GONE
         transcriptBuffer.clear()
         transcriptText.text = getString(R.string.transcript_hint)
         flagsText.text = getString(R.string.flags_hint)
@@ -579,6 +831,7 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         stopService(Intent(this, MicListenService::class.java))
         setStatus(getString(R.string.status_idle))
+        handler.postDelayed({ loadSavedCalls() }, 1000)
     }
 
     private fun hangUp() {
@@ -586,6 +839,7 @@ class MainActivity : AppCompatActivity() {
         stopService(Intent(this, MicListenService::class.java))
         stopFlicker()
         setStatus("Call ended.")
+        handler.postDelayed({ loadSavedCalls() }, 1000)
     }
 
 
@@ -741,5 +995,133 @@ class MainActivity : AppCompatActivity() {
 
     private fun setStatus(msg: String) {
         statusText.text = msg
+    }
+
+    // ---------- Agent C: live transcript, notification warning, saved calls ----------
+
+    private fun renderTranscript() {
+        val sb = SpannableStringBuilder()
+        for (line in liveLines) {
+            val start = sb.length
+            sb.append("[${line.timeLabel}] ${line.flag} | ${line.text}\n")
+            val flagEnd = start + "[${line.timeLabel}] ${line.flag}".length
+            sb.setSpan(
+                ForegroundColorSpan(
+                    ContextCompat.getColor(
+                        this,
+                        if (line.flag == "SCAM") R.color.flag else R.color.safe_text
+                    )
+                ),
+                start, flagEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        transcriptText.text = sb
+    }
+
+    private fun restoreLiveTranscript() {
+        if (liveLines.isNotEmpty()) return
+        val id = currentCallId ?: prefs.getString("current_call_id", null) ?: return
+        val lines = CallTranscriptStore.readLines(this, id)
+        if (lines.isEmpty()) return
+        currentCallId = id
+        liveLines.addAll(lines)
+        transcriptBuffer.clear()
+        lines.forEach { transcriptBuffer.append(it.text).append(" ") }
+        renderTranscript()
+        showVerdict(ScamEngine.analyze(transcriptBuffer.toString()), via = "rules (on-device)")
+    }
+
+    private fun checkNotifPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            notifWarningText.visibility = View.GONE
+            btnEnableNotif.visibility = View.GONE
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        val systemOn = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        if (granted && systemOn) {
+            notifWarningText.visibility = View.GONE
+            btnEnableNotif.visibility = View.GONE
+        } else {
+            notifWarningText.visibility = View.VISIBLE
+            btnEnableNotif.visibility = View.VISIBLE
+            notifWarningText.text = getString(R.string.notif_denied_warning)
+        }
+    }
+
+    private fun loadSavedCalls() {
+        savedCallsList.removeAllViews()
+        val calls = CallTranscriptStore.listCalls(this)
+        if (calls.isEmpty()) {
+            savedCallsList.addView(TextView(this).apply {
+                text = getString(R.string.saved_empty)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
+                textSize = 14f
+                setPadding(0, 8, 0, 8)
+            })
+            return
+        }
+        val dateFmt = SimpleDateFormat("d MMM, HH:mm", Locale.getDefault())
+        for (call in calls) {
+            val meta = call.meta
+            val lineCount = CallTranscriptStore.readLines(this, meta.callId).size
+            val verdict = when {
+                meta.endedAtMs == null -> "INTERRUPTED"
+                meta.finalType == "scam" -> "SCAM ${meta.finalScore ?: ""}"
+                meta.finalType != null -> "SAFE"
+                else -> "IN PROGRESS"
+            }
+            val label = "${dateFmt.format(Date(meta.startedAtMs))} · $verdict · $lineCount lines" +
+                (meta.number?.let { " · $it" } ?: "")
+            val btn = Button(this).apply {
+                text = label
+                setBackgroundResource(R.drawable.btn_dark)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
+                textSize = 13f
+                isAllCaps = false
+                gravity = android.view.Gravity.START
+                setPadding(32, 24, 32, 24)
+            }
+            btn.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 16 }
+            btn.setOnClickListener { openSavedCall(call) }
+            savedCallsList.addView(btn)
+        }
+    }
+
+    private fun openSavedCall(call: CallTranscriptStore.SavedCall) {
+        val meta = call.meta
+        val lines = CallTranscriptStore.readLines(this, meta.callId)
+        val dateFmt = SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault())
+        val header = StringBuilder()
+        header.append("Started: ").append(dateFmt.format(Date(meta.startedAtMs))).append("\n")
+        meta.number?.let { header.append("Number: ").append(it).append("\n") }
+        if (meta.lang.isNotEmpty()) header.append("Language: ").append(meta.lang).append("\n")
+        val endedAt = meta.endedAtMs
+        if (endedAt != null) {
+            header.append("Ended: ").append(dateFmt.format(Date(endedAt))).append("\n")
+            header.append("Verdict: ").append(meta.finalType ?: "—")
+                .append(" ").append(meta.finalScore ?: "").append("\n")
+        } else {
+            header.append("Ended: — (call interrupted — everything up to that point is saved)\n")
+        }
+        header.append("Lines: ").append(lines.size).append("\n\n")
+        val body = TextView(this).apply {
+            text = header.toString() +
+                lines.joinToString("\n") { "[${it.timeLabel}] ${it.flag} | ${it.text}" }
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
+            textSize = 14f
+            setPadding(48, 32, 48, 32)
+        }
+        val scroll = ScrollView(this).apply { addView(body) }
+        AlertDialog.Builder(this)
+            .setTitle("Saved call transcript")
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .show()
     }
 }

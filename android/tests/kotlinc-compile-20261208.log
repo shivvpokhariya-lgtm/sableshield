@@ -1,0 +1,3 @@
+/home/hatch/workspace/sableshield-rebuild/integrated/android/app/src/main/java/com/sableshield/app/CallStateReceiver.kt:91:69: warning: 'static field EXTRA_INCOMING_NUMBER: String' is deprecated. Deprecated in Java.
+                val number = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+                                                                    ^^^^^^^^^^^^^^^^^^^^^

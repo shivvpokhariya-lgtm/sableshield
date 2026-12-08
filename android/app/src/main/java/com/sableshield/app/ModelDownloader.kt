@@ -3,139 +3,128 @@ package com.sableshield.app
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.zip.ZipInputStream
+import java.security.MessageDigest
 
 /**
- * One-time voice-model download. Models are ~40MB each, Apache 2.0,
- * from the official Vosk models page (alphacephei.com/vosk/models).
+ * The voice model, bundled with the app — no download, ever.
  *
- * BUG FIX (2026-10-30) — why downloads failed with ENOENT:
- * The old code unzipped straight into the final model folder and
- * treated the model as "downloaded" if only am/final.mdl existed.
- * A slow / interrupted download therefore left a PARTIAL folder that
- * passed the check, and Vosk's Model() then threw
- * ENOENT (No such file or directory) on the first missing file
- * (conf/model.conf, graph/HCLG.fst, ...). The Download button then
- * said "already downloaded", so the user could never recover.
+ * Shruti Hindi (Udgam Labs, Apache-2.0): one 29.5 MB file, shruti.cact,
+ * that hears Hindi, English and Hinglish together, offline, in the native
+ * Cactus engine. Source: https://huggingface.co/udgamlabs/Shruti
+ * (Shruti Hindi, released 19 October 2026; SHA-256 below, checked against
+ * the project's published SHA256SUMS). Engine: Cactus 4.1.0
+ * (Cactus-Compute/cactus, Apache-2.0).
  *
- * New rules, all enforced here:
- *  1. Download to a temp zip, unzip to a TEMP folder, never the final one.
- *  2. A model counts as downloaded only if EVERY file Vosk needs exists.
- *  3. Only a fully verified temp folder is swapped into place.
- *     Any failure leaves the old folder untouched and deletes the temp.
- *  4. An incomplete download (bytes < server size) is rejected, never unzipped.
- *  5. The zip's top folder is stripped only if ALL entries share it —
- *     entries without a slash are no longer silently dropped.
+ * This replaces the old downloader, and with it the old failure mode:
+ * the old models were fetched over the network and unzipped on the phone, so
+ * an interrupted download left a partial folder that passed the "is it
+ * there?" check and then threw ENOENT on the first missing file at load
+ * time. There is nothing to download or unzip any more — the model ships
+ * inside the APK (assets/shruti.cact) and is copied once to the app's
+ * private files dir, verified by size and SHA-256. First run works with
+ * no network at all.
+ *
+ * The language constants are kept because MainActivity, CallStateReceiver
+ * and MicListenService all pass a language around. They no longer select
+ * a model file — there is only one — they select the language HINT given
+ * to the engine (see ShrutiRecognizer): "en" forces English, "hi" forces
+ * Hindi, "auto" lets the model detect the language, which is what it does
+ * best on Hindi and Hinglish.
  */
 object ModelDownloader {
 
     const val LANG_EN = "en"
     const val LANG_HI = "hi"
-    // Auto: both models decode the same mic stream in parallel.
+    // Auto: one model, language detected per chunk.
     const val LANG_AUTO = "auto"
 
-    private val URLS = mapOf(
-        LANG_EN to "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip",
-        LANG_HI to "https://alphacephei.com/vosk/models/vosk-model-small-hi-0.22.zip"
-    )
+    /** The model as it ships in the APK. */
+    const val MODEL_ASSET = "shruti.cact"
 
-    /** Files Vosk's Model() actually opens. Missing any one = ENOENT at load. */
-    private val REQUIRED_FILES = listOf(
-        "am/final.mdl",
-        "conf/model.conf",
-        "conf/mfcc.conf",
-        "graph/HCLG.fst"
-    )
+    /** The installed copy, in the app's private files dir. */
+    const val MODEL_FILE_NAME = "shruti.cact"
 
-    fun modelDir(context: Context, lang: String): File =
-        File(context.filesDir, "vosk-model-$lang")
+    /** Exact bytes of the released shruti.cact (29,546,527). */
+    const val MODEL_SIZE_BYTES = 29_546_527L
 
-    private fun tempDir(context: Context, lang: String): File =
-        File(context.filesDir, "vosk-model-$lang.tmp")
+    /** SHA-256 of the released shruti.cact, from udgamlabs/shruti SHA256SUMS. */
+    const val MODEL_SHA256 = "b189e954aaed4a9fd41acbad3ac05e486381e96325b22a4c695b9ea5153d7065"
 
-    /** Names of required files that are missing from [dir] (empty = complete). */
-    fun missingFiles(dir: File): List<String> =
-        REQUIRED_FILES.filter { !File(dir, it).exists() }
+    /** Where the model lives after install. */
+    fun modelFile(context: Context): File = File(context.filesDir, MODEL_FILE_NAME)
 
-    fun isDownloaded(context: Context, lang: String): Boolean {
-        val dir = modelDir(context, lang)
-        return dir.isDirectory && missingFiles(dir).isEmpty()
+    private fun tempFile(context: Context): File = File(context.filesDir, "$MODEL_FILE_NAME.tmp")
+
+    /** True when the installed model exists and has exactly the released size. */
+    fun isReady(context: Context): Boolean {
+        val f = modelFile(context)
+        return f.isFile && f.length() == MODEL_SIZE_BYTES
     }
 
     /**
-     * Downloads + unzips on a background thread. Callbacks run on the
-     * main thread. onProgress receives 0..100 (or -1 when size unknown).
+     * The old name, kept so MainActivity and CallStateReceiver compile
+     * unchanged. [lang] is ignored: one model covers English, Hindi and
+     * Hinglish, so readiness does not depend on the language.
      */
-    fun download(
-        context: Context,
-        lang: String,
-        onProgress: (Int) -> Unit,
-        onDone: (Boolean, String) -> Unit
-    ) {
-        val appContext = context.applicationContext
-        val url = URLS[lang] ?: run {
-            onDone(false, "Unknown language: $lang")
-            return
+    fun isDownloaded(context: Context, lang: String): Boolean = isReady(context)
+
+    /**
+     * First-run self-test. Returns the problems with the installed model,
+     * each naming the file — empty means the model is good. Checks, in
+     * order: the file exists, it has exactly the released size, its
+     * SHA-256 matches the released file. A corrupt install is reported by
+     * name here and at load time, never silently skipped.
+     */
+    fun verifyModel(context: Context): List<String> {
+        val problems = mutableListOf<String>()
+        val f = modelFile(context)
+        if (!f.isFile) {
+            problems.add("$MODEL_FILE_NAME is missing (expected in app files, ${MODEL_SIZE_BYTES} bytes)")
+            return problems
         }
-        Thread {
-            val main = Handler(Looper.getMainLooper())
-            fun done(ok: Boolean, msg: String) = main.post { onDone(ok, msg) }
-            fun progress(p: Int) = main.post { onProgress(p) }
-            val tmp = tempDir(appContext, lang)
-            try {
-                // Cache dir must exist before FileOutputStream, or the
-                // OS throws ENOENT on the zip itself.
-                val cacheDir = appContext.cacheDir
-                if (!cacheDir.exists()) cacheDir.mkdirs()
-                val zipFile = File(cacheDir, "vosk-model-$lang.zip")
-                zipFile.parentFile?.mkdirs()
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 30_000
-                conn.readTimeout = 180_000
-                conn.connect()
-                if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                    done(false, "Download failed: HTTP ${conn.responseCode} from $url")
-                    return@Thread
+        if (f.length() != MODEL_SIZE_BYTES) {
+            problems.add(
+                "$MODEL_FILE_NAME is ${f.length()} bytes, expected $MODEL_SIZE_BYTES " +
+                    "(incomplete copy — reinstall it from the app)"
+            )
+            return problems
+        }
+        val actual = sha256Hex(f)
+        if (actual == null) {
+            problems.add("$MODEL_FILE_NAME could not be read for verification")
+        } else if (!actual.equals(MODEL_SHA256, ignoreCase = true)) {
+            problems.add(
+                "$MODEL_FILE_NAME checksum mismatch (expected ${MODEL_SHA256.take(12)}…, " +
+                    "got ${actual.take(12)}…) — the file is corrupt, reinstall it from the app"
+            )
+        }
+        return problems
+    }
+
+    private fun sha256Hex(file: File): String? {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(1024 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
                 }
-                val total = conn.contentLengthLong
-                var read = 0L
-                conn.inputStream.use { input ->
-                    FileOutputStream(zipFile).use { out ->
-                        val buf = ByteArray(8192)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            read += n
-                            if (total > 0) progress(((read * 100) / total).toInt())
-                        }
-                    }
-                }
-                if (total > 0 && read < total) {
-                    zipFile.delete()
-                    done(false, "Download incomplete ($read of $total bytes) — check connection and tap Download again.")
-                    return@Thread
-                }
-                installFromZip(zipFile, lang, appContext, { ok, msg -> done(ok, msg) })
-            } catch (e: Exception) {
-                try { tmp.deleteRecursively() } catch (ignored: Exception) { }
-                done(false, "Download error (${e.javaClass.simpleName}): ${e.message} — check connection and tap Download again.")
             }
-        }.start()
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /**
-     * DIRECT LISTENING (2026-10-30): install a voice model bundled in
-     * the APK itself (assets/models/vosk-model-<lang>.zip). No network,
-     * no alphacephei download, no ENOENT from a partial download — the
-     * model is already on the phone the moment the app is installed.
-     * Falls back to the network download only if the asset is absent.
+     * Installs the bundled model: copies assets/shruti.cact to a temp
+     * file, verifies size + SHA-256, then swaps it into place. Any failure
+     * leaves the previous install untouched and deletes the temp file.
+     * Callbacks run on the main thread. [lang] is ignored (one model).
      */
     fun installBundled(
         context: Context,
@@ -143,104 +132,59 @@ object ModelDownloader {
         onDone: (Boolean, String) -> Unit
     ) {
         val appContext = context.applicationContext
+        if (isReady(appContext) && verifyModel(appContext).isEmpty()) {
+            onDone(true, "Model ready — bundled with the app, no download needed.")
+            return
+        }
         Thread {
             val main = Handler(Looper.getMainLooper())
             fun done(ok: Boolean, msg: String) = main.post { onDone(ok, msg) }
+            val tmp = tempFile(appContext)
             try {
-                val cacheDir = appContext.cacheDir
-                if (!cacheDir.exists()) cacheDir.mkdirs()
-                val zipFile = File(cacheDir, "vosk-model-$lang.zip")
-                appContext.assets.open("models/vosk-model-$lang.zip").use { input ->
-                    FileOutputStream(zipFile).use { out -> input.copyTo(out) }
+                if (tmp.exists()) tmp.delete()
+                appContext.assets.open(MODEL_ASSET).use { input ->
+                    FileOutputStream(tmp).use { out -> input.copyTo(out) }
                 }
-                installFromZip(zipFile, lang, appContext, { ok, msg -> done(ok, msg) })
+                if (tmp.length() != MODEL_SIZE_BYTES) {
+                    tmp.delete()
+                    done(false, "Bundled model is incomplete (${tmp.length()} of $MODEL_SIZE_BYTES bytes) — reinstall the app.")
+                    return@Thread
+                }
+                val actual = sha256Hex(tmp)
+                if (actual == null || !actual.equals(MODEL_SHA256, ignoreCase = true)) {
+                    tmp.delete()
+                    done(false, "Bundled model failed its checksum — reinstall the app.")
+                    return@Thread
+                }
+                val final = modelFile(appContext)
+                if (final.exists()) final.delete()
+                if (!tmp.renameTo(final)) {
+                    tmp.copyTo(final, overwrite = true)
+                    tmp.delete()
+                }
+                done(true, "Model ready — bundled with the app, no download needed.")
             } catch (e: Exception) {
-                done(false, "Bundled model not available (${e.javaClass.simpleName}) — use Download instead.")
+                try { tmp.delete() } catch (ignored: Exception) { }
+                done(false, "Bundled model not available (${e.javaClass.simpleName}: ${e.message}) — reinstall the app.")
             }
         }.start()
     }
 
-    /** Unzip + verify + swap a zip into place. Shared by download and bundled install. */
-    private fun installFromZip(
-        zipFile: File,
+    /**
+     * Kept so MainActivity's Download button compiles unchanged. There is
+     * no network download any more — this installs the bundled model and
+     * reports progress as 100 on success. The button's label should read
+     * "Set up voice model", not "Download".
+     */
+    fun download(
+        context: Context,
         lang: String,
-        appContext: Context,
-        done: (Boolean, String) -> Unit
+        onProgress: (Int) -> Unit,
+        onDone: (Boolean, String) -> Unit
     ) {
-        val tmp = tempDir(appContext, lang)
-        try {
-            if (tmp.exists()) tmp.deleteRecursively()
-            tmp.mkdirs()
-            unzip(zipFile, tmp)
-            zipFile.delete()
-            val missing = missingFiles(tmp)
-            if (missing.isNotEmpty()) {
-                tmp.deleteRecursively()
-                done(false, "Model files missing after unzip: ${missing.joinToString(", ")}")
-                return
-            }
-            val finalDir = modelDir(appContext, lang)
-            if (finalDir.exists()) finalDir.deleteRecursively()
-            if (!tmp.renameTo(finalDir)) {
-                tmp.copyRecursively(finalDir, overwrite = true)
-                tmp.deleteRecursively()
-            }
-            if (isDownloaded(appContext, lang)) {
-                done(true, "Model ready ($lang)")
-            } else {
-                done(false, "Model could not be installed — try again.")
-            }
-        } catch (e: Exception) {
-            try { tmp.deleteRecursively() } catch (ignored: Exception) { }
-            done(false, "Model install error (${e.javaClass.simpleName}): ${e.message}")
-        }
-    }
-
-    private fun unzip(zipFile: File, destDir: File) {
-        // First pass: collect entry names to find the common top folder.
-        val names = mutableListOf<String>()
-        ZipInputStream(BufferedInputStream(zipFile.inputStream())).use { zin ->
-            while (true) {
-                val entry = zin.nextEntry ?: break
-                names.add(entry.name)
-                zin.closeEntry()
-            }
-        }
-        val topFolder = names
-            .filter { it.contains("/") }
-            .map { it.substringBefore("/") }
-            .groupingBy { it }.eachCount()
-            .maxByOrNull { it.value }?.key
-            ?.takeIf { top -> names.all { it == "$top/" || it.startsWith("$top/") } }
-        ZipInputStream(BufferedInputStream(zipFile.inputStream())).use { zin ->
-            val destCanonical = destDir.canonicalPath
-            while (true) {
-                val entry = zin.nextEntry ?: break
-                val rel = if (topFolder != null) {
-                    entry.name.removePrefix("$topFolder/")
-                } else {
-                    entry.name
-                }
-                if (rel.isEmpty()) {
-                    zin.closeEntry()
-                    continue
-                }
-                val out = File(destDir, rel)
-                // Zip-slip guard.
-                if (!out.canonicalPath.startsWith(destCanonical)) {
-                    zin.closeEntry()
-                    continue
-                }
-                if (entry.isDirectory) {
-                    out.mkdirs()
-                } else {
-                    out.parentFile?.mkdirs()
-                    FileOutputStream(out).use { fos ->
-                        zin.copyTo(fos)
-                    }
-                }
-                zin.closeEntry()
-            }
+        installBundled(context, lang) { ok, msg ->
+            if (ok) onProgress(100)
+            onDone(ok, msg)
         }
     }
 }

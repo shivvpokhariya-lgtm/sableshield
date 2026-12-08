@@ -1,5 +1,3 @@
-# Keep Vosk + JNA (reflection/JNI targets that R8 cannot see).
--keep class org.vosk.** { *; }
--keep class com.sun.jna.** { *; }
--dontwarn org.vosk.**
--dontwarn com.sun.jna.**
+# Keep the Shruti JNI bridge (native methods R8 cannot see being called).
+-keep class com.sableshield.app.CactusBridge { *; }
+-keep class com.sableshield.app.ShrutiRecognizer { *; }

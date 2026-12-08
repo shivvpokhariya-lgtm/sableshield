@@ -18,11 +18,13 @@ and stops the scam before your money is gone.</string>
     <string name="btn_hangup">Hang up now</string>
     <string name="btn_report_scam">Report scam</string>
     <string name="btn_reset">Reset</string>
-    <string name="btn_download">Download voice model</string>
+    <string name="btn_download">Set up voice model</string>
     <string name="btn_start">Start listening</string>
     <string name="btn_stop">Stop</string>
     <string name="btn_permissions">Request all permissions</string>
     <string name="btn_overlay">Allow overlay permission (warning over calls)</string>
+    <string name="checklist_intro">Every gate auto-start needs, checked live. Fix the ✗ rows and the next call starts listening by itself.</string>
+    <string name="diag_empty">No call yet — diagnostics appear here after the next call.</string>
     <string name="btn_refresh_calls">Refresh recent calls</string>
     <string name="btn_report">Report this number</string>
     <string name="report_hint">Number to report (blank = last call’s number)</string>
@@ -31,6 +33,13 @@ and stops the scam before your money is gone.</string>
     <string name="transcript_hint">Transcript will appear here as the call is listened to.</string>
     <string name="flags_hint">Red flags will appear here…</string>
     <string name="notif_channel">Call protection</string>
+    <string name="notif_scam_channel">Scam warnings</string>
+    <string name="notif_scam_channel_desc">High-priority scam warnings with sound and vibration, shown the moment a scam pattern is detected.</string>
+    <string name="notif_denied_warning">Notifications are OFF — scam warnings cannot pop up or vibrate. Turn them on below; the on-screen banner over the call still warns you.</string>
+    <string name="btn_enable_notif">Turn on notifications</string>
+    <string name="live_partial_hint">Listening…</string>
+    <string name="saved_empty">No saved call transcripts yet — they appear here after a listened call.</string>
+    <string name="btn_refresh_saved">Refresh saved transcripts</string>
     <string name="notif_title">SableShield is listening</string>
     <string name="notif_text">Keep the call on speaker — you will be warned the moment a scam is detected.</string>
     <string name="notif_call_title">Call in progress</string>
@@ -40,7 +49,7 @@ and stops the scam before your money is gone.</string>
     <string name="btn_start_using">Start using SableShield</string>
     <string name="btn_demo_scam">Demo: Scam call</string>
     <string name="btn_demo_safe">Demo: Safe call</string>
-    <string name="policy_accept">I accept the privacy policy: audio never leaves this phone, nothing is recorded or stored, transcription runs on-device.</string>
+    <string name="policy_accept">I accept the privacy policy: audio never leaves this phone, transcription runs on-device, and call transcripts are stored on this phone only — never sent anywhere — so I can read them back. I can delete saved transcripts in the app.</string>
     <string name="demo_label">DEMO — SEE IT WORK</string>
     <string name="notif_fsi_text">SableShield is listening — tap to open.</string>
 </resources>

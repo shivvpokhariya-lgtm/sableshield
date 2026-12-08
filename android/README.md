@@ -12,7 +12,7 @@ The goal is a full call companion: live verdicts on every call, a verdict banner
 
 ## How it works
 
-- **Speech recognition: Vosk, on-device.** The mic stream (16 kHz mono) goes into Vosk models for English (`vosk-model-small-en-us-0.15`) and Hindi (`vosk-model-small-hi-0.22`), run in parallel in Auto mode, so Hinglish is caught too. Audio never leaves the phone. This is deliberately *not* Android's built-in SpeechRecognizer — that one is cloud-based and would send call audio to a server, which breaks the privacy promise.
+- **Speech recognition: Shruti, on-device.** The mic stream (16 kHz mono) goes into one Shruti model (`shruti.cact`, 29.5 MB, Udgam Labs, Apache-2.0) running in the native Cactus engine — Hindi, English and Hinglish together, no language switching, no download. Hindi comes out in Devanagari, English words stay in English, which is exactly the mix the rule engine scores. Audio never leaves the phone. This is deliberately *not* Android's built-in SpeechRecognizer — that one is cloud-based and would send call audio to a server, which breaks the privacy promise. The sherpa-onnx pack of the same model was NOT used: it is ~190 MB at runtime and scored worse than the native engine in the author's own tests.
 - **Detection: rule engine + optional Gemma 4.** Every transcript chunk is scored by `ScamEngine` (OTP +40, urgency/block/freeze +25, secrecy +20, password/PIN/card/CVV +30, prize/link/remote-access tools +25, police/legal threats +20). If the user types their own Gemini API key into the app, Gemma 4 (`gemma-4-26b-a4b-it`) confirms the first flag. Without a key, the rule engine works on its own — nothing fails.
 - **Call auto-start.** On an incoming call the app starts listening by itself (full-screen-intent path) and slides a verdict banner over the call screen on the first scam signal. Detection stays on for the whole call — there is no silence timeout; 20 seconds of quiet only shows a "still listening" note.
 - **Pressure signal, honestly labelled.** Fast + loud speech (over 180 words/min and high volume) shows a "pressured delivery" note. This is pace and volume only — true emotion classification (angry/scared from tone) is **not** built and is not claimed.
@@ -27,7 +27,7 @@ The goal is a full call companion: live verdicts on every call, a verdict banner
 
 ## Status
 
-Verified on emulator: landing → start page → demo (real-engine verdict) → setup complete → main screen; EN+HI models downloaded; all permissions granted; receiver registered; launcher icon (white `S.` box).
+Verified on emulator: landing → start page → demo (real-engine verdict) → setup complete → main screen; Shruti model bundled in the APK (verified by size + SHA-256 on install); all permissions granted; receiver registered; launcher icon (white `S.` box).
 
 Repo note: the launcher foreground ships here as a vector drawable (`res/drawable/ic_launcher_foreground.xml`) — the same S. box design — so the repo builds with no binary PNG. The emulator build uses a rendered PNG of the same design.
 
@@ -39,6 +39,8 @@ Mic (listening), phone state (call start/end), call log (recent calls + incoming
 
 ## Build
 
-Open `android/` in Android Studio, let Gradle sync finish (JDK 17+), build from the Build menu, run on a phone. There is no `gradlew` in this repo — Studio builds only. On first launch, grant permissions, download the voice models in-app, and optionally type a Gemini API key into the app's key field.
+Open `android/` in Android Studio, let Gradle sync finish (JDK 17+), build from the Build menu, run on a phone. There is no `gradlew` in this repo — Studio builds only. The native engine needs the **NDK + CMake** installed (Studio offers both on first sync; the Gradle build fails without them). On first launch, grant permissions — the voice model is already in the app, so listening works with no download — and optionally type a Gemini API key into the app's key field.
+
+**Model + engine, pinned:** `app/src/main/assets/shruti.cact` is Shruti Hindi from `udgamlabs/Shruti` (29,546,527 bytes, SHA-256 `b189e954…d7065` — checked against the project's published SHA256SUMS); the engine is Cactus 4.1.0 (`app/src/main/cpp/prebuilt/*/libcactus.a` + `cactus.h`, Apache-2.0). To refresh either, run `./fetch-shruti.sh` — it re-downloads the pinned files and verifies every SHA-256 before replacing anything. The APK is ~36 MB (29.5 MB model + ~2 MB engine per ABI + app code), well under the 60 MB budget that would have forced a download fallback.
 
 **Key safety:** never put a key in code or in this repo. A key that reaches a repo counts as public — revoke it and make a new one. In the app, the key lives only in the phone's private prefs and goes nowhere except straight to Google's API.

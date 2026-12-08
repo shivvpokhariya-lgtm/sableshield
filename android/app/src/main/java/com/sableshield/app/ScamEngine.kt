@@ -6,7 +6,7 @@ package com.sableshield.app
  * keyword + tactic matching, so it works offline and never fails.
  *
  * Three pattern sets run together, because real Indian scam calls mix
- * all three: English, Hindi (Devanagari, as the Hindi Vosk model outputs),
+ * all three: English, Hindi (Devanagari, as the Shruti model outputs),
  * and Roman Hinglish ("account block ho jayega", "kisi ko mat batana").
  * The match patterns stay multilingual — the flag text shown to the
  * user is always English, because the app UI is purely English.
@@ -58,7 +58,7 @@ object ScamEngine {
         )
     )
 
-    // Devanagari — output of the Hindi Vosk model (vosk-model-small-hi-0.22).
+    // Devanagari — output of the Shruti model (shruti.cact).
     private val hindiRules = listOf(
         Rule(
             "ओटीपी|वन टाइम पासवर्ड|सत्यापन कोड",

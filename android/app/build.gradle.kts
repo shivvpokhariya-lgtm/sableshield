@@ -13,6 +13,26 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1-prototype"
+
+        // Native Cactus engine (Shruti): built from app/src/main/cpp.
+        // arm64-v8a covers every modern phone; armeabi-v7a covers older
+        // 32-bit phones. Needs the NDK + CMake (see cpp/CMakeLists.txt).
+        ndk {
+            abiFilters.add("arm64-v8a")
+            abiFilters.add("armeabi-v7a")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags.add("-O2")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildTypes {
@@ -37,8 +57,6 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.2")
-    // Vosk on-device speech recognition (Apache 2.0). The @aar classifier
-    // pulls the variant with prebuilt native .so files; JNA bridges to it.
-    implementation("com.alphacephei:vosk-android:0.3.75@aar")
-    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    // Speech recognition is Shruti on the native Cactus engine (Apache 2.0),
+    // built from app/src/main/cpp — no speech-recognition dependency here.
 }
