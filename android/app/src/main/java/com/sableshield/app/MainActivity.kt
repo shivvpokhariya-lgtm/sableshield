@@ -1024,6 +1024,11 @@ class MainActivity : AppCompatActivity() {
             )
         }
         transcriptText.text = sb
+        // Auto-scroll to the newest line: the transcript grows downwards
+        // and the newest chunk is the one the user needs to see.
+        (mainScroll as? ScrollView)?.post {
+            (mainScroll as ScrollView).fullScroll(View.FOCUS_DOWN)
+        }
     }
 
     private fun restoreLiveTranscript() {
