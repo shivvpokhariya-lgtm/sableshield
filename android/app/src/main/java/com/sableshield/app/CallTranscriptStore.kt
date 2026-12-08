@@ -30,12 +30,12 @@ import java.util.Locale
  * service stopped without finalising) — its .txt is still complete up
  * to the last flushed chunk, and the list UI shows it as INTERRUPTED.
  *
- * PRIVACY NOTE: this deliberately stores transcripts on-device. The
- * app's launch copy ("nothing is recorded or stored", policy checkbox
- * in strings.xml, manifest comment) says the opposite — that wording
- * must be updated by the product owner before this ships, or storage
- * must be put behind an explicit opt-in. This file does NOT change
- * that wording on its own.
+ * PRIVACY NOTE: this deliberately stores transcripts on-device.
+ * The user-visible copy now says so honestly (main screen "Private
+ * by design" section and the policy checkbox in strings.xml):
+ * audio never leaves the phone and is never stored; call transcripts
+ * are saved on this phone only, never sent anywhere, and can be
+ * deleted in the app.
  */
 object CallTranscriptStore {
 

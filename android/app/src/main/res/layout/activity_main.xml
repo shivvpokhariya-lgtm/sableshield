@@ -461,7 +461,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Open-weight Gemma 4 runs on the device. Audio never leaves the phone — no recording, no storage, and you opt in."
+                android:text="Open-weight Gemma 4 runs on the device. Audio never leaves the phone and is never stored. Call transcripts are saved on this phone only — never sent anywhere — and you can delete them in the app."
                 android:textColor="@color/muted"
                 android:textSize="14sp" />
 
