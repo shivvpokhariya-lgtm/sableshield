@@ -131,12 +131,60 @@ object ScamEngine {
         )
     )
 
+    // Negation cues: a demand rule (OTP / password / PIN) only fires
+    // when the trigger is NOT negated in its own clause. "We will never
+    // ask for your OTP", "I do not need any OTP" and "Do not share your
+    // OTP" are a genuine caller warning you, not a scam demand — the old
+    // engine scored all of them as scams. Only the demand rules are
+    // negated: urgency ("blocked in 2 hours"), isolation ("do not tell
+    // anyone") and legal-threat rules keep firing, because their
+    // patterns are themselves the scam tactic.
+    private val negationCues = listOf(
+        "never", "do not", "don't", "does not", "doesn't",
+        "did not", "didn't", "won't", "will not", "would not",
+        "no need", "not ask", "not needed", "never ask",
+        // Hindi / Hinglish cues for the Devanagari demand rules.
+        "nahi", "nahin", "kabhi nahi", "mat "
+    )
+
+    // True when the match sits in a clause that negates the demand,
+    // e.g. "we will never ask for your OTP". The clause is the text
+    // between sentence boundaries around the match.
+    private fun isNegatedDemand(text: String, matchStart: Int, matchEnd: Int): Boolean {
+        val boundaries = listOf('.', '?', '!', ';', '\n')
+        var clauseStart = 0
+        for (b in boundaries) {
+            val i = text.lastIndexOf(b, matchStart - 1)
+            if (i > clauseStart) clauseStart = i + 1
+        }
+        var clauseEnd = text.length
+        for (b in boundaries) {
+            val i = text.indexOf(b, matchEnd)
+            if (i in 0 until clauseEnd) clauseEnd = i
+        }
+        val clause = text.substring(clauseStart, clauseEnd).lowercase()
+        return negationCues.any { it in clause }
+    }
+
+    private fun isDemandRule(rule: Rule): Boolean =
+        "OTP" in rule.flag || "Password, PIN" in rule.flag
+
     fun analyze(text: String): Verdict {
         val t = text.lowercase()
         val flags = mutableListOf<String>()
         var score = 5
         for (rule in englishRules + hindiRules + hinglishRules) {
-            if (Regex(rule.pattern).containsMatchIn(t)) {
+            val regex = Regex(rule.pattern)
+            val fired = if (!isDemandRule(rule)) {
+                regex.containsMatchIn(t)
+            } else {
+                // A demand fires only if at least one of its matches is
+                // NOT negated in its own clause.
+                regex.findAll(t).any { m ->
+                    !isNegatedDemand(t, m.range.first, m.range.last + 1)
+                }
+            }
+            if (fired) {
                 if (!flags.contains(rule.flag)) {
                     flags.add(rule.flag)
                     score += rule.weight

@@ -64,17 +64,45 @@ SAFE_LINES = [
     "Hello, this is BawliManav from your bank. I am calling about your new debit card delivery.",
     "Your card will arrive in 3-5 working days. No action is needed from your side.",
     "Okay, thank you. Do you need anything from me?",
-    # Mirrors DemoScripts.kt after the 2026-12-08 reword (old line tripped
-    # OTP/password rules with no negation handling — see DemoScripts.kt).
-    "No, I do not need anything from you. If you have questions, please call the number on the back of your card.",
+    # Mirrors DemoScripts.kt — restored 2026-12-08 now that negation
+    # handling suppresses the demand rules in this clause.
+    "No, I do not need any OTP, password, or PIN.",
 ]
+
+
+NEGATION_CUES = [
+    "never", "do not", "don't", "does not", "doesn't",
+    "did not", "didn't", "won't", "will not", "would not",
+    "no need", "not ask", "not needed", "never ask",
+    "nahi", "nahin", "kabhi nahi", "mat ",
+]
+
+
+def _is_negated(text, m):
+    start = 0
+    for b in ".?!;\n":
+        i = text.rfind(b, 0, m.start())
+        if i > start:
+            start = i + 1
+    end = len(text)
+    for b in ".?!;\n":
+        i = text.find(b, m.end())
+        if 0 <= i < end:
+            end = i
+    clause = text[start:end].lower()
+    return any(cue in clause for cue in NEGATION_CUES)
 
 
 def analyze(text):
     t = text.lower()
     flags, score = [], 5
     for pat, flag, w in RULES:
-        if re.search(pat, t) and flag not in flags:
+        is_demand = "OTP" in flag or "Password, PIN" in flag
+        if is_demand:
+            fired = any(not _is_negated(t, m) for m in re.finditer(pat, t))
+        else:
+            fired = bool(re.search(pat, t))
+        if fired and flag not in flags:
             flags.append(flag)
             score += w
     return ("safe" if not flags else "scam", min(score, 98), flags)
@@ -127,6 +155,25 @@ results.append(check('Police threat still flags ("police case")',
 results.append(check('"pay a fine" still flags with police context',
                      "pay a fine of 500 rupees or the police will arrest you",
                      "scam", 25, 1))
+# Fix 2 (2026-12-08): negation handling for demand rules.
+results.append(check('Negated OTP demand must NOT flag ("never ask")',
+                     "We will never ask for your OTP or password on a call.",
+                     "safe", 5, 0))
+results.append(check('Negated OTP demand must NOT flag ("do not need")',
+                     "No, I do not need any OTP, password, or PIN.",
+                     "safe", 5, 0))
+results.append(check('Negated OTP advice must NOT flag ("do not share")',
+                     "Do not share your OTP with anyone, not even us.",
+                     "safe", 5, 0))
+results.append(check('Hindi negated OTP must NOT flag ("kabhi nahi")',
+                     "ham aapse OTP kabhi nahi mangenge",
+                     "safe", 5, 0))
+results.append(check('Real OTP demand still flags',
+                     "Please share your OTP now to verify your account.",
+                     "scam", 45, 1))  # OTP 40 + base 5
+results.append(check('Scam OTP + urgency still flags (negation in another clause does not save it)',
+                     "We will never ask for your password. An OTP has been sent to your phone, share it now or your account will be blocked in 2 hours.",
+                     "scam", 70, 2))  # OTP 40 + urgency 25 + base 5
 
 print()
 if all(results):
