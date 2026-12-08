@@ -13,6 +13,9 @@ package com.sableshield.app
  */
 object ScamEngine {
 
+    /** At or above this score a verdict is a scam; below it, LOW RISK. */
+    const val SCAM_THRESHOLD = 35
+
     data class Verdict(
         val type: String, // "scam" or "safe"
         val title: String,
@@ -204,6 +207,23 @@ object ScamEngine {
                     "No urgency or threat",
                     "No isolation pressure"
                 )
+            )
+        }
+        // Score band: a single weak pattern (police threat alone = 25,
+        // urgency alone = 30) is NOT a scam verdict — the old code showed
+        // "SCAM SIGNALS FOUND — BE CAREFUL" at 25%, which misled the
+        // user. Threshold 35: any demand (OTP 45, password 35) or any
+        // two patterns is a scam; below that it is LOW RISK with the
+        // weak signal named, and no warning fires (callers of
+        // analyze() treat type == "scam" as the warning trigger).
+        if (score < SCAM_THRESHOLD) {
+            return Verdict(
+                type = "safe",
+                title = "LOW RISK — WEAK SIGNAL ONLY",
+                score = "LOW RISK",
+                sub = "Only a weak scam pattern matched ($score%). Stay alert — never share an OTP or password on a call.",
+                flags = emptyList(),
+                safe = flags.map { "Weak signal: $it" }
             )
         }
         return Verdict(

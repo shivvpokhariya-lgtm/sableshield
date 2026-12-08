@@ -105,7 +105,10 @@ def analyze(text):
         if fired and flag not in flags:
             flags.append(flag)
             score += w
-    return ("safe" if not flags else "scam", min(score, 98), flags)
+    score = min(score, 98)
+    # Score band (mirrors ScamEngine.kt): >= 35 is a scam, below it LOW RISK.
+    typ = "scam" if flags and score >= 35 else "safe"
+    return (typ, score, flags)
 
 
 def check(name, text, want_type, want_score, want_nflags):
@@ -128,10 +131,12 @@ results.append(check("Empty transcript", "", "safe", 5, 0))
 results.append(check("Hindi OTP scam (Roman OTP + Hinglish urgency)",
                      "aapka OTP bata dijiye, khata band ho jayega",
                      "scam", 70, 2))  # OTP 40 + Hinglish urgency 25 + base 5
-results.append(check("Hinglish urgency only", "account band ho jayega, turant karo",
-                     "scam", 30, 1))
-results.append(check("Police threat only", "police case ho jayega, fine bharna padega",
-                     "scam", 25, 1))
+results.append(check("Hinglish urgency only (weak band -> LOW RISK)",
+                     "account band ho jayega, turant karo",
+                     "safe", 30, 1))
+results.append(check("Police threat only (weak band -> LOW RISK)",
+                     "police case ho jayega, fine bharna padega",
+                     "safe", 25, 1))
 results.append(check("Benign chat", "hello, how are you, see you tomorrow",
                      "safe", 5, 0))
 # Fix 1 (2026-12-08): word boundaries + bare "fine"/"case" dropped.
@@ -149,12 +154,12 @@ results.append(check('"fine condition" must NOT flag',
 results.append(check('"pin" inside "shipping" must NOT flag',
                      "your shipping order will arrive tomorrow",
                      "safe", 5, 0))
-results.append(check('Police threat still flags ("police case")',
+results.append(check('Police threat still matches, but weak band -> LOW RISK',
                      "police case ho jayega, fine bharna padega",
-                     "scam", 25, 1))
-results.append(check('"pay a fine" still flags with police context',
+                     "safe", 25, 1))
+results.append(check('"pay a fine" still matches, but weak band -> LOW RISK',
                      "pay a fine of 500 rupees or the police will arrest you",
-                     "scam", 25, 1))
+                     "safe", 25, 1))
 # Fix 2 (2026-12-08): negation handling for demand rules.
 results.append(check('Negated OTP demand must NOT flag ("never ask")',
                      "We will never ask for your OTP or password on a call.",
@@ -174,6 +179,17 @@ results.append(check('Real OTP demand still flags',
 results.append(check('Scam OTP + urgency still flags (negation in another clause does not save it)',
                      "We will never ask for your password. An OTP has been sent to your phone, share it now or your account will be blocked in 2 hours.",
                      "scam", 70, 2))  # OTP 40 + urgency 25 + base 5
+
+# Fix 3 (2026-12-08): score band — single weak pattern is LOW RISK, not SCAM.
+results.append(check("Password demand alone (35) is a scam",
+                     "please tell me your password to verify your identity",
+                     "scam", 35, 1))  # password 30 + base 5
+results.append(check("Two weak patterns together (urgency + isolation) is a scam",
+                     "your account will be blocked, do not tell anyone",
+                     "scam", 50, 2))  # urgency 25 + isolation 20 + base 5
+results.append(check("Prize lure alone (30) is LOW RISK, not SCAM",
+                     "you have won a lottery prize, congratulations",
+                     "safe", 30, 1))
 
 print()
 if all(results):
