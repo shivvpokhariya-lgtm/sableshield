@@ -32,6 +32,7 @@ and stops the scam before your money is gone.</string>
     <string name="status_idle">IDLE — no call being listened to</string>
     <string name="transcript_hint">Transcript will appear here as the call is listened to.</string>
     <string name="flags_hint">Red flags will appear here…</string>
+    <string name="verdict_hint">Verdict will appear here once the call is analysed.</string>
     <string name="notif_channel">Call protection</string>
     <string name="notif_scam_channel">Scam warnings</string>
     <string name="notif_scam_channel_desc">High-priority scam warnings with sound and vibration, shown the moment a scam pattern is detected.</string>

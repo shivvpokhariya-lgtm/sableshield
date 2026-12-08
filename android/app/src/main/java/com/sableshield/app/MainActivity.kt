@@ -817,12 +817,20 @@ class MainActivity : AppCompatActivity() {
         startListeningService(lang)
     }
 
+    // Fresh listen = fresh session: transcript, flags AND verdict all
+    // reset together. The old code reset the flags box here but left the
+    // previous call's verdict on screen, so after stop the verdict said
+    // one thing and the flags box said "will appear here" — and on stop
+    // neither is touched, so both keep the last result together.
     private fun startListeningService(lang: String) {
         liveLines.clear()
         livePartialText.visibility = View.GONE
         transcriptBuffer.clear()
         transcriptText.text = getString(R.string.transcript_hint)
         flagsText.text = getString(R.string.flags_hint)
+        verdictText.text = getString(R.string.verdict_hint)
+        verdictText.setBackgroundResource(R.drawable.card_bg)
+        stopFlicker()
         ContextCompat.startForegroundService(this, MicListenService.startIntent(this, lang))
         setStatus("Listening started… keep the call on speaker.")
     }
